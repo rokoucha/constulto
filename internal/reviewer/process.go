@@ -119,7 +119,7 @@ func Restrictions(adapter string) []string {
 	case "muse":
 		return []string{"write:disabled", "shell:disabled", "web:disabled", "foreign-context:none", "session-log:none", "approval:never"}
 	case "opencode":
-		return []string{"edit:deny", "bash:deny", "task:deny", "webfetch:deny", "websearch:deny", "external-directory:deny", "project-config:disabled", "global-config:isolated", "plugins:pure", "external-skills:disabled"}
+		return []string{"edit:deny", "shell:deny", "subagents:deny", "webfetch:deny", "websearch:deny", "external-directory:deny", "project-config:disabled", "global-config:isolated", "private-runtime", "external-skills:denied"}
 	case "codex":
 		return []string{"sandbox:workspace-write", "workspace:disposable-clone", "tmpdir:writable", "network:disabled", "subagents:disabled", "approval:never", "session:ephemeral", "user-config:loaded", "rules:ignored", "daemon:disabled"}
 	case "antigravity":

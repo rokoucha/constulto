@@ -6,6 +6,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -43,26 +44,48 @@ func TestParseOpenCodeClassifiesErrorEvent(t *testing.T) {
 	}
 }
 
-func TestProbeOpenCodeRequires118(t *testing.T) {
-	dir := t.TempDir()
-	command := filepath.Join(dir, "fake-opencode")
-	script := "#!/bin/sh\nif [ \"$1\" = --version ]; then echo 2.0.0; else echo '--pure --format --agent --dir --model'; fi\n"
-	if err := os.WriteFile(command, []byte(script), 0700); err != nil {
-		t.Fatal(err)
-	}
-	probe := probeOpenCode(context.Background(), command)
-	if probe.Supported || !bytes.Contains([]byte(probe.Error), []byte("1.18.x")) {
-		t.Fatalf("unexpected probe: %#v", probe)
+func TestProbeOpenCodeChecksVersionSpecificCapabilities(t *testing.T) {
+	for _, tc := range []struct {
+		name, version, help, wantError string
+	}{
+		{"legacy", "1.18.36", "--pure --format --agent --dir --model", ""},
+		{"legacy-latest", "1.19.6", "--pure --format --agent --dir --model", ""},
+		{"standalone", "warning: update check failed\nopencode v2.4.4", "--standalone --format --agent --model", ""},
+		{"missing-standalone", "opencode v2.4.4", "--pure --format --agent --dir --model", "--standalone"},
+		{"unchecked-version", "opencode v2.0.0", "--standalone --format --agent --model", "unsupported OpenCode version"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			command := filepath.Join(t.TempDir(), "fake-opencode")
+			script := `#!/bin/sh
+case "$*" in
+  --version) echo '` + tc.version + `' ;;
+  'run --help') echo '` + tc.help + `' ;;
+  *) exit 2 ;;
+esac
+`
+			if err := os.WriteFile(command, []byte(script), 0700); err != nil {
+				t.Fatal(err)
+			}
+			probe := probeOpenCode(context.Background(), command)
+			if probe.Supported != (tc.wantError == "") || !strings.Contains(probe.Error, tc.wantError) {
+				t.Fatalf("unexpected probe: %#v", probe)
+			}
+		})
 	}
 }
 
 func TestOpenCodeConfigDeniesActiveCapabilities(t *testing.T) {
-	configRaw, raw, err := openCodeConfig("provider/model")
+	configRaw, raw, err := openCodeConfig("provider/model", true)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if !bytes.Contains(configRaw, []byte(`"model":"provider/model"`)) {
 		t.Fatalf("configured model missing: %s", configRaw)
+	}
+	for _, action := range []string{"plugin.use", "mcp.use", "skill.use", "websearch.use"} {
+		if !bytes.Contains(configRaw, []byte(`{"action":"`+action+`","effect":"deny","resource":"*"}`)) {
+			t.Fatalf("denial policy missing for %s: %s", action, configRaw)
+		}
 	}
 	for _, capability := range []string{`"edit":"deny"`, `"bash":"deny"`, `"task":"deny"`, `"webfetch":"deny"`, `"websearch":"deny"`, `"external_directory":"deny"`} {
 		if !bytes.Contains(raw, []byte(capability)) {
@@ -110,6 +133,16 @@ func TestRunOpenCodeUsesRestrictedEnvironment(t *testing.T) {
 	command := filepath.Join(dir, "fake-opencode")
 	review := `{\"summary\":\"checked\",\"findings\":[],\"decisions\":[],\"scope\":{\"reviewed\":[],\"notReviewed\":[],\"testsNotRun\":[]}}`
 	script := `#!/bin/sh
+case "$*" in
+  --version) echo 'opencode v2.4.4'; exit 0 ;;
+  'run --help') echo '--standalone --format --agent --model'; exit 0 ;;
+  'run --format json --agent constulto-reviewer --standalone --model provider/model') ;;
+  *) exit 2 ;;
+esac
+test "$OPENCODE_CONFIG_PROJECT_DISABLE" = true || exit 3
+test "$(basename "$PWD")" = workspace || exit 3
+test -f source.txt || exit 3
+test ! -e opencode.json || exit 3
 case "$OPENCODE_PERMISSION" in
   *'"edit":"deny"'*'"task":"deny"'*'"webfetch":"deny"'*) ;;
   *) echo 'unsafe permissions' >&2; exit 3 ;;
@@ -120,6 +153,11 @@ printf '%s\n' '{"type":"step_finish","part":{"reason":"stop","cost":0.1}}'
 `
 	if err := os.WriteFile(command, []byte(script), 0700); err != nil {
 		t.Fatal(err)
+	}
+	for _, name := range []string{"source.txt", "opencode.json"} {
+		if err := os.WriteFile(filepath.Join(dir, name), nil, 0600); err != nil {
+			t.Fatal(err)
+		}
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
