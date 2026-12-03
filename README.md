@@ -127,6 +127,9 @@ Codexのレビュアーは、仮説をファイル変更やテスト実行で確
 provider報告コストは実際の請求額を保証しません。
 
 Cursor CLI は `--mode ask` と `--sandbox enabled` で実行し、一時設定で Shell・Write・WebFetch・MCP とサブエージェント起動を拒否します。読み取れる範囲は Cursor の実行環境に依存します。
+Cursor 用のアダプターには `cursor-agent` を指定します。Grok Build に移行済みの `grok` は別のCLI契約を使います。
+
+OpenCode は 1.18.x・1.19.x と 2.4.x に対応します。2.4.x は `--standalone` で専用サーバーを起動し、1.x は `--pure` で起動します。どちらもリポジトリ設定を無効にし、一時設定の読み取り専用エージェントを使います。OpenCode の認証と `model` に指定するモデルは利用環境で設定してください。
 
 ## License
 

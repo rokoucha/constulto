@@ -20,28 +20,53 @@ import (
 
 const openCodeAgent = "constulto-reviewer"
 
+var openCodeVersionPattern = regexp.MustCompile(`(?m)^(?:opencode v?)?(1\.(?:18|19)|2\.4)\.[0-9]+\r?$`)
+
 func probeOpenCode(ctx context.Context, command string) Probe {
+	probe, _ := probeOpenCodeInvocation(ctx, command)
+	return probe
+}
+
+func probeOpenCodeInvocation(ctx context.Context, command string) (Probe, bool) {
 	version, err := exec.CommandContext(ctx, command, "--version").CombinedOutput()
-	if err != nil {
-		return Probe{Error: strings.TrimSpace(string(version)) + ": " + err.Error()}
-	}
 	versionText := strings.TrimSpace(string(version))
-	if !regexp.MustCompile(`(^|[^0-9])1\.18\.[0-9]+([^0-9]|$)`).MatchString(versionText) {
-		return Probe{Version: versionText, Error: "unsupported OpenCode version; constulto requires 1.18.x"}
+	probe := Probe{Version: versionText}
+	if err != nil {
+		probe.Error = versionText + ": " + err.Error()
+		return probe, false
+	}
+	match := openCodeVersionPattern.FindStringSubmatch(versionText)
+	if match == nil {
+		probe.Error = "unsupported OpenCode version; constulto requires 1.18.x, 1.19.x, or 2.4.x"
+		return probe, false
+	}
+	standalone := match[1] == "2.4"
+	flags := []string{"--format", "--agent", "--model"}
+	if standalone {
+		flags = append(flags, "--standalone")
+	} else {
+		flags = append(flags, "--pure", "--dir")
 	}
 	help, err := exec.CommandContext(ctx, command, "run", "--help").CombinedOutput()
 	if err != nil {
-		return Probe{Version: versionText, Error: err.Error()}
+		probe.Error = err.Error()
+		return probe, false
 	}
-	for _, flag := range []string{"--pure", "--format", "--agent", "--dir", "--model"} {
+	for _, flag := range flags {
 		if !bytes.Contains(help, []byte(flag)) {
-			return Probe{Version: versionText, Error: "required capability missing: " + flag}
+			probe.Error = "required capability missing: " + flag
+			return probe, false
 		}
 	}
-	return Probe{Version: versionText, Supported: true}
+	probe.Supported = true
+	return probe, standalone
 }
 
 func runOpenCode(ctx context.Context, agent config.Agent, workingDir string, prompt []byte) (*runstore.Review, Metadata, []byte, []byte, error) {
+	probe, standalone := probeOpenCodeInvocation(ctx, agent.Command)
+	if !probe.Supported {
+		return nil, Metadata{}, nil, nil, fmt.Errorf("OpenCode: %s", probe.Error)
+	}
 	configDir, err := os.MkdirTemp("", "constulto-opencode-config-")
 	if err != nil {
 		return nil, Metadata{}, nil, nil, err
@@ -53,11 +78,16 @@ func runOpenCode(ctx context.Context, agent config.Agent, workingDir string, pro
 		return nil, Metadata{}, nil, nil, err
 	}
 
-	content, permissions, err := openCodeConfig(agent.Model)
+	content, permissions, err := openCodeConfig(agent.Model, standalone)
 	if err != nil {
 		return nil, Metadata{}, nil, nil, err
 	}
-	args := []string{"run", "--pure", "--format", "json", "--agent", openCodeAgent, "--dir", workspace}
+	args := []string{"run", "--format", "json", "--agent", openCodeAgent}
+	if standalone {
+		args = append(args, "--standalone")
+	} else {
+		args = append(args, "--pure", "--dir", workspace)
+	}
 	if agent.Model != "" {
 		args = append(args, "--model", agent.Model)
 	}
@@ -65,6 +95,10 @@ func runOpenCode(ctx context.Context, agent config.Agent, workingDir string, pro
 	// Keep configuration discovery away from the untrusted repository. --dir
 	// still gives the reviewer read/search access to the intended workspace.
 	cmd.Dir = configDir
+	if standalone {
+		// OpenCode 2 resolves the review directory from the process cwd.
+		cmd.Dir = workspace
+	}
 	schema, err := assets.FS.ReadFile("schema/review-result.json")
 	if err != nil {
 		return nil, Metadata{}, nil, nil, err
@@ -75,7 +109,7 @@ func runOpenCode(ctx context.Context, agent config.Agent, workingDir string, pro
 	input.Write(schema)
 	input.WriteString("\n</output-schema>\n")
 	cmd.Stdin = &input
-	cmd.Env = replaceEnv(os.Environ(), map[string]string{
+	cmd.Env = replaceEnv(cmd.Environ(), map[string]string{
 		"CONSTULTO_DEPTH":                     "1",
 		"XDG_CONFIG_HOME":                     configDir,
 		"OPENCODE_CONFIG":                     "",
@@ -86,6 +120,7 @@ func runOpenCode(ctx context.Context, agent config.Agent, workingDir string, pro
 		"OPENCODE_DISABLE_DEFAULT_PLUGINS":    "true",
 		"OPENCODE_DISABLE_EXTERNAL_SKILLS":    "true",
 		"OPENCODE_DISABLE_PROJECT_CONFIG":     "true",
+		"OPENCODE_CONFIG_PROJECT_DISABLE":     "true",
 		"OPENCODE_DISABLE_CLAUDE_CODE":        "true",
 		"OPENCODE_DISABLE_CLAUDE_CODE_PROMPT": "true",
 		"OPENCODE_DISABLE_CLAUDE_CODE_SKILLS": "true",
@@ -130,7 +165,7 @@ func openCodeWorkspace(configDir, workingDir string) (string, error) {
 	return workspace, nil
 }
 
-func openCodeConfig(model string) ([]byte, []byte, error) {
+func openCodeConfig(model string, standalone bool) ([]byte, []byte, error) {
 	read := map[string]string{"*": "allow", "*.env": "deny", "*.env.*": "deny", "*.env.example": "allow"}
 	permission := map[string]any{
 		"*": "deny", "read": read, "glob": "allow", "grep": "allow", "list": "allow",
@@ -150,6 +185,15 @@ func openCodeConfig(model string) ([]byte, []byte, error) {
 		"permission": map[string]string{"*": "deny"},
 		"agent":      map[string]any{openCodeAgent: reviewerAgent},
 		"mcp":        map[string]any{}, "plugin": []string{}, "instructions": []string{},
+	}
+	if standalone {
+		// v2 normalizes the v1 agent permissions, but standalone mode alone
+		// does not replace the v1 --pure plugin restriction.
+		var policies []map[string]string
+		for _, action := range []string{"plugin.use", "mcp.use", "skill.use", "websearch.use"} {
+			policies = append(policies, map[string]string{"action": action, "resource": "*", "effect": "deny"})
+		}
+		document["policies"] = policies
 	}
 	content, err := json.Marshal(document)
 	if err != nil {
