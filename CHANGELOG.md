@@ -1,5 +1,10 @@
 # Changelog
 
+## [v0.0.7](https://github.com/rokoucha/constulto/compare/v0.0.6...v0.0.7) - 2026-12-04
+
+### Fixes and improvements
+- Preserve OpenCode final answers for invalid reviews by @rokoucha in https://github.com/rokoucha/constulto/pull/28
+
 ## [v0.0.6](https://github.com/rokoucha/constulto/compare/v0.0.5...v0.0.6) - 2026-12-03
 
 ### Fixes and improvements
