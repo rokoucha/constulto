@@ -27,6 +27,21 @@ func TestParseOpenCodeCompletedReview(t *testing.T) {
 	}
 }
 
+func TestParseOpenCodePreservesMalformedFinalAnswer(t *testing.T) {
+	raw := []byte(`{"type":"text","part":{"text":"earlier step"}}
+{"type":"step_start"}
+{"type":"text","part":{"text":"  {\"findings\": [] length:0}  "}}
+{"type":"step_finish","part":{"reason":"stop"}}
+`)
+	review, metadata, err := parseOpenCode(raw)
+	if review != nil || !errors.Is(err, ErrInvalidOutput) || !strings.Contains(err.Error(), "final-answer.txt byte 19") {
+		t.Fatalf("expected invalid JSON with a byte offset, got %v, %v", review, err)
+	}
+	if got := string(metadata.FinalAnswer); got != "  {\"findings\": [] length:0}  " {
+		t.Fatalf("expected the unmodified final text, got %q", got)
+	}
+}
+
 func TestParseOpenCodeRequiresSuccessfulFinish(t *testing.T) {
 	raw := []byte(`{"type":"text","part":{"text":"{}"}}
 {"type":"step_finish","part":{"reason":"error"}}
@@ -119,6 +134,14 @@ func TestOpenCodeWorkspaceExcludesRepositoryConfiguration(t *testing.T) {
 		if _, err := os.Lstat(filepath.Join(workspace, name)); !os.IsNotExist(err) {
 			t.Fatalf("%s was not excluded: %v", name, err)
 		}
+	}
+}
+
+func TestJSONPayloadOffsetWithFence(t *testing.T) {
+	prefix := "  ```json\n\t"
+	payload, offset := jsonPayload(prefix + "{\"findings\": [] length:0}\n``` ")
+	if payload != "{\"findings\": [] length:0}" || offset != len(prefix) {
+		t.Fatalf("got payload %q at offset %d", payload, offset)
 	}
 }
 

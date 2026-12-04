@@ -225,6 +225,21 @@ func (s Store) SaveWorkspaceChanges(runID, name string, patch []byte) error {
 	return atomicWrite(filepath.Join(dir, "workspace.patch"), patch)
 }
 
+// SaveFinalAnswer stores the reviewer text separately from its raw event stream.
+func (s Store) SaveFinalAnswer(runID, name string, answer []byte) error {
+	if !runIDPattern.MatchString(runID) {
+		return fmt.Errorf("invalid run ID")
+	}
+	dir := filepath.Join(s.Root, runID)
+	if name != "" {
+		dir = s.agentDir(runID, name)
+		if err := os.MkdirAll(dir, 0700); err != nil {
+			return err
+		}
+	}
+	return atomicWrite(filepath.Join(dir, "final-answer.txt"), answer)
+}
+
 func (s Store) SaveAgent(runID, name string, result RunResult, answer, diagnostics []byte) error {
 	dir := s.agentDir(runID, name)
 	if err := os.MkdirAll(dir, 0700); err != nil {
