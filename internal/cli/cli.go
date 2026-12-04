@@ -808,7 +808,16 @@ func (a App) followup(ctx context.Context, args followupCommand) int {
 // runReviewer は使い捨てのクローンを使うアダプターならクローンを用意して実行し、加えられた変更を記録します。
 func runReviewer(ctx context.Context, store runstore.Store, runID, name string, agent config.Agent, target gitstate.Target, prompt []byte) (*runstore.Review, reviewer.Metadata, []byte, []byte, error) {
 	if !reviewer.UsesWorkspace(agent.Adapter) {
-		return reviewer.Run(ctx, agent, target.Root, prompt)
+		review, metadata, raw, diagnostics, runErr := reviewer.Run(ctx, agent, target.Root, prompt)
+		if len(metadata.FinalAnswer) > 0 {
+			if err := store.SaveFinalAnswer(runID, name, metadata.FinalAnswer); err != nil {
+				diagnostics = append(diagnostics, []byte("\nconstulto: save final answer: "+err.Error()+"\n")...)
+				if runErr == nil {
+					runErr = fmt.Errorf("save final answer: %w", err)
+				}
+			}
+		}
+		return review, metadata, raw, diagnostics, runErr
 	}
 	workspace, err := gitstate.NewWorkspace(target.Root, target.Included)
 	if err != nil {

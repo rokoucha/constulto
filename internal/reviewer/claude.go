@@ -35,6 +35,7 @@ type Probe struct {
 }
 
 type Metadata struct {
+	FinalAnswer     []byte
 	Model           string
 	ObservedModels  []string
 	ProviderCostUSD *float64

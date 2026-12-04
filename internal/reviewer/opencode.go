@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
 	"os"
@@ -12,6 +13,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"unicode"
 
 	"github.com/rokoucha/constulto/assets"
 	"github.com/rokoucha/constulto/internal/config"
@@ -134,7 +136,7 @@ func runOpenCode(ctx context.Context, agent config.Agent, workingDir string, pro
 	}
 	review, metadata, err := parseOpenCode(stdout)
 	if err != nil {
-		return nil, Metadata{}, stdout, stderr, err
+		return nil, metadata, stdout, stderr, err
 	}
 	metadata.Model = "unknown"
 	return review, metadata, stdout, stderr, nil
@@ -210,7 +212,7 @@ func parseOpenCode(raw []byte) (*runstore.Review, Metadata, error) {
 	var cost float64
 	hasCost := false
 	finished := false
-	for scanner.Scan() {
+	for line := 1; scanner.Scan(); line++ {
 		var event struct {
 			Type  string `json:"type"`
 			Error any    `json:"error"`
@@ -221,7 +223,7 @@ func parseOpenCode(raw []byte) (*runstore.Review, Metadata, error) {
 			} `json:"part"`
 		}
 		if err := json.Unmarshal(scanner.Bytes(), &event); err != nil {
-			return nil, Metadata{}, fmt.Errorf("%w: invalid OpenCode JSONL event: %v", ErrInvalidOutput, err)
+			return nil, Metadata{}, fmt.Errorf("%w: invalid OpenCode JSONL event at line %d: %v", ErrInvalidOutput, line, err)
 		}
 		switch event.Type {
 		case "error":
@@ -250,28 +252,41 @@ func parseOpenCode(raw []byte) (*runstore.Review, Metadata, error) {
 	if !finished || answer.Len() == 0 {
 		return nil, Metadata{}, fmt.Errorf("%w: OpenCode returned no completed result", ErrInvalidOutput)
 	}
-	payload := []byte(stripJSONFence(answer.String()))
+	metadata := Metadata{FinalAnswer: []byte(answer.String())}
+	if hasCost {
+		metadata.ProviderCostUSD = &cost
+	}
+	text, offset := jsonPayload(answer.String())
+	payload := []byte(text)
 	if err := config.Validate("schema/review-result.json", payload); err != nil {
-		return nil, Metadata{}, fmt.Errorf("%w: invalid OpenCode review: %v", ErrInvalidOutput, err)
+		var syntax *json.SyntaxError
+		if errors.As(err, &syntax) {
+			return nil, metadata, fmt.Errorf("%w: invalid OpenCode review at final-answer.txt byte %d: %v", ErrInvalidOutput, int64(offset)+syntax.Offset, err)
+		}
+		return nil, metadata, fmt.Errorf("%w: invalid OpenCode review: %v", ErrInvalidOutput, err)
 	}
 	var review runstore.Review
 	if err := json.Unmarshal(payload, &review); err != nil {
-		return nil, Metadata{}, err
-	}
-	metadata := Metadata{}
-	if hasCost {
-		metadata.ProviderCostUSD = &cost
+		return nil, metadata, fmt.Errorf("%w: invalid OpenCode review: %v", ErrInvalidOutput, err)
 	}
 	return &review, metadata, nil
 }
 
 func stripJSONFence(value string) string {
-	value = strings.TrimSpace(value)
-	if strings.HasPrefix(value, "```json") && strings.HasSuffix(value, "```") {
-		return strings.TrimSpace(strings.TrimSuffix(strings.TrimPrefix(value, "```json"), "```"))
+	payload, _ := jsonPayload(value)
+	return payload
+}
+
+func jsonPayload(value string) (string, int) {
+	remaining := strings.TrimLeftFunc(value, unicode.IsSpace)
+	offset := len(value) - len(remaining)
+	remaining = strings.TrimRightFunc(remaining, unicode.IsSpace)
+	for _, prefix := range []string{"```json", "```"} {
+		if strings.HasPrefix(remaining, prefix) && strings.HasSuffix(remaining, "```") {
+			body := strings.TrimSuffix(strings.TrimPrefix(remaining, prefix), "```")
+			payload := strings.TrimLeftFunc(body, unicode.IsSpace)
+			return strings.TrimRightFunc(payload, unicode.IsSpace), offset + len(prefix) + len(body) - len(payload)
+		}
 	}
-	if strings.HasPrefix(value, "```") && strings.HasSuffix(value, "```") {
-		return strings.TrimSpace(strings.TrimSuffix(strings.TrimPrefix(value, "```"), "```"))
-	}
-	return value
+	return remaining, offset
 }
