@@ -165,7 +165,12 @@ func git(dir string, args ...string) ([]byte, error) {
 }
 
 func gitInput(dir string, input []byte, args ...string) ([]byte, error) {
+	return gitWithEnv(dir, input, nil, args...)
+}
+
+func gitWithEnv(dir string, input []byte, env []string, args ...string) ([]byte, error) {
 	cmd := exec.Command("git", args...)
+	cmd.Env = env
 	cmd.Dir = dir
 	if input != nil {
 		cmd.Stdin = bytes.NewReader(input)

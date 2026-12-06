@@ -65,26 +65,47 @@ func probeOpenCodeInvocation(ctx context.Context, command string) (Probe, bool) 
 }
 
 func runOpenCode(ctx context.Context, agent config.Agent, workingDir string, prompt []byte) (*runstore.Review, Metadata, []byte, []byte, error) {
+	stdout, stderr, runErr := invokeOpenCode(ctx, agent, workingDir, prompt, false)
+	if runErr != nil {
+		return nil, Metadata{}, stdout, stderr, runErr
+	}
+	review, metadata, err := parseOpenCode(stdout)
+	if err != nil {
+		return nil, metadata, stdout, stderr, err
+	}
+	metadata.Model = "unknown"
+	return review, metadata, stdout, stderr, nil
+}
+
+func invokeOpenCode(ctx context.Context, agent config.Agent, workingDir string, prompt []byte, implement bool) ([]byte, []byte, error) {
 	probe, standalone := probeOpenCodeInvocation(ctx, agent.Command)
+	if implement && ctx.Err() != nil {
+		return nil, nil, ctx.Err()
+	}
 	if !probe.Supported {
-		return nil, Metadata{}, nil, nil, fmt.Errorf("OpenCode: %s", probe.Error)
+		return nil, nil, fmt.Errorf("OpenCode: %s", probe.Error)
 	}
 	configDir, err := os.MkdirTemp("", "constulto-opencode-config-")
 	if err != nil {
-		return nil, Metadata{}, nil, nil, err
+		return nil, nil, err
 	}
 	defer os.RemoveAll(configDir)
 	_ = os.Chmod(configDir, 0700)
-	workspace, err := openCodeWorkspace(configDir, workingDir)
-	if err != nil {
-		return nil, Metadata{}, nil, nil, err
+	workspace := workingDir
+	name := openCodeAgent
+	if implement {
+		name = "constulto-implementer"
+	} else {
+		workspace, err = openCodeWorkspace(configDir, workingDir)
+		if err != nil {
+			return nil, nil, err
+		}
 	}
-
-	content, permissions, err := openCodeConfig(agent.Model, standalone)
+	content, permissions, err := openCodeConfig(agent.Model, standalone, implement, name)
 	if err != nil {
-		return nil, Metadata{}, nil, nil, err
+		return nil, nil, err
 	}
-	args := []string{"run", "--format", "json", "--agent", openCodeAgent}
+	args := []string{"run", "--format", "json", "--agent", name}
 	if standalone {
 		args = append(args, "--standalone")
 	} else {
@@ -101,15 +122,19 @@ func runOpenCode(ctx context.Context, agent config.Agent, workingDir string, pro
 		// OpenCode 2 resolves the review directory from the process cwd.
 		cmd.Dir = workspace
 	}
-	schema, err := assets.FS.ReadFile("schema/review-result.json")
-	if err != nil {
-		return nil, Metadata{}, nil, nil, err
-	}
 	var input bytes.Buffer
-	input.Write(bytes.ReplaceAll(prompt, []byte(workingDir), []byte(workspace)))
-	input.WriteString("\n\nReturn only one JSON object matching this schema exactly. Do not use Markdown fences or add prose.\n<output-schema>\n")
-	input.Write(schema)
-	input.WriteString("\n</output-schema>\n")
+	input.Write(prompt)
+	if !implement {
+		schema, err := assets.FS.ReadFile("schema/review-result.json")
+		if err != nil {
+			return nil, nil, err
+		}
+		input.Reset()
+		input.Write(bytes.ReplaceAll(prompt, []byte(workingDir), []byte(workspace)))
+		input.WriteString("\n\nReturn only one JSON object matching this schema exactly. Do not use Markdown fences or add prose.\n<output-schema>\n")
+		input.Write(schema)
+		input.WriteString("\n</output-schema>\n")
+	}
 	cmd.Stdin = &input
 	cmd.Env = replaceEnv(cmd.Environ(), map[string]string{
 		"CONSTULTO_DEPTH":                     "1",
@@ -130,16 +155,14 @@ func runOpenCode(ctx context.Context, agent config.Agent, workingDir string, pro
 		"OPENCODE_ENABLE_PARALLEL":            "false",
 		"OPENCODE_PURE":                       "true",
 	})
+	if implement {
+		cmd.Env = implementationEnv(cmd.Env)
+	}
 	stdout, stderr, runErr := runCommand(ctx, cmd)
-	if runErr != nil {
-		return nil, Metadata{}, stdout, stderr, classifyFailure(stdout, stderr, runErr)
+	if runErr != nil && ctx.Err() == nil {
+		runErr = classifyFailure(stdout, stderr, runErr)
 	}
-	review, metadata, err := parseOpenCode(stdout)
-	if err != nil {
-		return nil, metadata, stdout, stderr, err
-	}
-	metadata.Model = "unknown"
-	return review, metadata, stdout, stderr, nil
+	return stdout, stderr, runErr
 }
 
 func openCodeWorkspace(configDir, workingDir string) (string, error) {
@@ -167,7 +190,7 @@ func openCodeWorkspace(configDir, workingDir string) (string, error) {
 	return workspace, nil
 }
 
-func openCodeConfig(model string, standalone bool) ([]byte, []byte, error) {
+func openCodeConfig(model string, standalone, implement bool, name string) ([]byte, []byte, error) {
 	read := map[string]string{"*": "allow", "*.env": "deny", "*.env.*": "deny", "*.env.example": "allow"}
 	permission := map[string]any{
 		"*": "deny", "read": read, "glob": "allow", "grep": "allow", "list": "allow",
@@ -179,13 +202,19 @@ func openCodeConfig(model string, standalone bool) ([]byte, []byte, error) {
 		"description": "Read-only independent reviewer", "mode": "primary", "permission": permission,
 		"prompt": "Review only. Never modify files, run shell commands, access the network, or delegate work.",
 	}
+	if implement {
+		permission["edit"] = "allow"
+		permission["bash"] = "allow"
+		reviewerAgent["description"] = "Implementation delegate"
+		reviewerAgent["prompt"] = "Implement the brief in the supplied workspace. Keep all changes in that workspace and do not commit or push."
+	}
 	if model != "" {
 		reviewerAgent["model"] = model
 	}
 	document := map[string]any{
 		"share":      "disabled",
 		"permission": map[string]string{"*": "deny"},
-		"agent":      map[string]any{openCodeAgent: reviewerAgent},
+		"agent":      map[string]any{name: reviewerAgent},
 		"mcp":        map[string]any{}, "plugin": []string{}, "instructions": []string{},
 	}
 	if standalone {
@@ -206,6 +235,27 @@ func openCodeConfig(model string, standalone bool) ([]byte, []byte, error) {
 }
 
 func parseOpenCode(raw []byte) (*runstore.Review, Metadata, error) {
+	answer, metadata, err := openCodeAnswer(raw)
+	if err != nil {
+		return nil, Metadata{}, err
+	}
+	text, offset := jsonPayload(answer)
+	payload := []byte(text)
+	if err := config.Validate("schema/review-result.json", payload); err != nil {
+		var syntax *json.SyntaxError
+		if errors.As(err, &syntax) {
+			return nil, metadata, fmt.Errorf("%w: invalid OpenCode review at final-answer.txt byte %d: %v", ErrInvalidOutput, int64(offset)+syntax.Offset, err)
+		}
+		return nil, metadata, fmt.Errorf("%w: invalid OpenCode review: %v", ErrInvalidOutput, err)
+	}
+	var review runstore.Review
+	if err := json.Unmarshal(payload, &review); err != nil {
+		return nil, metadata, fmt.Errorf("%w: invalid OpenCode review: %v", ErrInvalidOutput, err)
+	}
+	return &review, metadata, nil
+}
+
+func openCodeAnswer(raw []byte) (string, Metadata, error) {
 	scanner := bufio.NewScanner(bytes.NewReader(raw))
 	scanner.Buffer(make([]byte, 64*1024), outputLimit)
 	var answer strings.Builder
@@ -223,19 +273,20 @@ func parseOpenCode(raw []byte) (*runstore.Review, Metadata, error) {
 			} `json:"part"`
 		}
 		if err := json.Unmarshal(scanner.Bytes(), &event); err != nil {
-			return nil, Metadata{}, fmt.Errorf("%w: invalid OpenCode JSONL event at line %d: %v", ErrInvalidOutput, line, err)
+			return "", Metadata{}, fmt.Errorf("%w: invalid OpenCode JSONL event at line %d: %v", ErrInvalidOutput, line, err)
 		}
 		switch event.Type {
 		case "error":
 			message, _ := json.Marshal(event.Error)
-			return nil, Metadata{}, classifyMessage("OpenCode error: "+string(message), ErrAgentFailed)
+			return "", Metadata{}, classifyMessage("OpenCode error: "+string(message), ErrAgentFailed)
 		case "step_start":
 			answer.Reset()
+			finished = false
 		case "text":
 			answer.WriteString(event.Part.Text)
 		case "step_finish":
 			if event.Part.Reason != "stop" && event.Part.Reason != "tool-calls" {
-				return nil, Metadata{}, classifyMessage("OpenCode finished with reason "+event.Part.Reason, ErrAgentFailed)
+				return "", Metadata{}, classifyMessage("OpenCode finished with reason "+event.Part.Reason, ErrAgentFailed)
 			}
 			if event.Part.Reason == "stop" {
 				finished = true
@@ -247,29 +298,16 @@ func parseOpenCode(raw []byte) (*runstore.Review, Metadata, error) {
 		}
 	}
 	if err := scanner.Err(); err != nil {
-		return nil, Metadata{}, fmt.Errorf("%w: OpenCode JSONL: %v", ErrInvalidOutput, err)
+		return "", Metadata{}, fmt.Errorf("%w: OpenCode JSONL: %v", ErrInvalidOutput, err)
 	}
 	if !finished || answer.Len() == 0 {
-		return nil, Metadata{}, fmt.Errorf("%w: OpenCode returned no completed result", ErrInvalidOutput)
+		return "", Metadata{}, fmt.Errorf("%w: OpenCode returned no completed result", ErrInvalidOutput)
 	}
 	metadata := Metadata{FinalAnswer: []byte(answer.String())}
 	if hasCost {
 		metadata.ProviderCostUSD = &cost
 	}
-	text, offset := jsonPayload(answer.String())
-	payload := []byte(text)
-	if err := config.Validate("schema/review-result.json", payload); err != nil {
-		var syntax *json.SyntaxError
-		if errors.As(err, &syntax) {
-			return nil, metadata, fmt.Errorf("%w: invalid OpenCode review at final-answer.txt byte %d: %v", ErrInvalidOutput, int64(offset)+syntax.Offset, err)
-		}
-		return nil, metadata, fmt.Errorf("%w: invalid OpenCode review: %v", ErrInvalidOutput, err)
-	}
-	var review runstore.Review
-	if err := json.Unmarshal(payload, &review); err != nil {
-		return nil, metadata, fmt.Errorf("%w: invalid OpenCode review: %v", ErrInvalidOutput, err)
-	}
-	return &review, metadata, nil
+	return answer.String(), metadata, nil
 }
 
 func stripJSONFence(value string) string {

@@ -90,7 +90,7 @@ esac
 }
 
 func TestOpenCodeConfigDeniesActiveCapabilities(t *testing.T) {
-	configRaw, raw, err := openCodeConfig("provider/model", true)
+	configRaw, raw, err := openCodeConfig("provider/model", true, false, openCodeAgent)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -1,6 +1,6 @@
 # constulto
 
-コーディングエージェントがコーディングエージェントに相談するためのツール
+コーディングエージェントが別のコーディングエージェントへレビューや実装を依頼するためのツール
 
 ## How to use
 
@@ -101,6 +101,32 @@ constulto skill install --agent codex --force
 }
 ```
 
+## Claude CodeやCodexから実装を委譲する
+
+`implement` はユーザー設定のプロファイルを1つ選んで実装を委譲します。初期対応は OpenCode と Codex です。OpenCode Go の Muse Spark 1.3 Contributor を使う場合は、OpenCode CLI で OpenCode Go にログインし、`agents` に次のプロファイルを追加します。
+
+```json
+"opencode": {
+  "adapter": "opencode",
+  "command": "opencode",
+  "model": "opencode-go/muse-spark-1.3-contributor"
+}
+```
+
+対象リポジトリで、変更範囲、受け入れ条件、確認用コマンドを記した依頼書を指定します。Codex へ委譲する場合も同じコマンドで `--agent codex` を指定できます。
+
+```sh
+constulto implement --agent opencode --brief implement.md --dry-run
+constulto implement --agent opencode --brief implement.md --json
+git apply --check /path/from/result/changes.patch
+git apply /path/from/result/changes.patch
+```
+
+- 作業コピーには追跡中ファイルの現在の内容を使います。未追跡ファイルは `--include path/to/file` で指定し、ignore とプロジェクト設定の `exclude` に該当する未追跡ファイルは対象外です。追跡中ファイルにも `exclude` が適用されます。Gitの履歴・リモート・リポジトリのローカル設定は持ち込みません。サブモジュールは未対応です。委譲先が入れ子のGitリポジトリを作った場合は失敗として報告し、その外で採取できた差分を保存します。
+- 結果にはステータス、担当の報告、パッチのパスが含まれます。記録先は `${XDG_STATE_HOME:-~/.local/state}/constulto/implementations/` です。失敗時に採取できた差分は `partial.patch` に保存します。パッチが空なら `no-changes` を返します。
+- 親エージェントがパッチを確認してから適用し、必要なテストを再実行します。委譲中の元ファイルの変更や、親側のローカル ignore に該当する同名ファイルとの競合は、`git apply --check` で確認してください。
+- OpenCode の実装エージェントには編集とシェル実行を許可します。一時Gitリポジトリは作業の分離に使います。シェルをOSレベルで制限する必要がある場合は、呼び出し元のサンドボックスを使い、信頼できるCLIとリポジトリで実行してください。Codex は `workspace-write` で起動します。
+
 ## Claude CodeからCodexへレビューを依頼する
 
 1. `constulto skill install --agent claude` でスキルをインストールします。既存版の更新は `--force` を指定します。
@@ -129,7 +155,7 @@ provider報告コストは実際の請求額を保証しません。
 Cursor CLI は `--mode ask` と `--sandbox enabled` で実行し、一時設定で Shell・Write・WebFetch・MCP とサブエージェント起動を拒否します。読み取れる範囲は Cursor の実行環境に依存します。
 Cursor 用のアダプターには `cursor-agent` を指定します。Grok Build に移行済みの `grok` は別のCLI契約を使います。
 
-OpenCode は 1.18.x・1.19.x と 2.4.x に対応します。2.4.x は `--standalone` で専用サーバーを起動し、1.x は `--pure` で起動します。どちらもリポジトリ設定を無効にし、一時設定の読み取り専用エージェントを使います。OpenCode の認証と `model` に指定するモデルは利用環境で設定してください。
+OpenCode は 1.18.x・1.19.x と 2.4.x に対応します。2.4.x は `--standalone` で専用サーバーを起動し、1.x は `--pure` で起動します。どちらもリポジトリ設定を無効にし、レビューでは一時設定の読み取り専用エージェントを使います。OpenCode の認証と `model` に指定するモデルは利用環境で設定してください。
 
 ## License
 

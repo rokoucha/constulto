@@ -83,31 +83,7 @@ func runCodex(ctx context.Context, agent config.Agent, workingDir string, prompt
 		return nil, Metadata{}, nil, nil, err
 	}
 
-	args := []string{
-		"--no-daemon",
-		"--ask-for-approval", "never",
-		"exec",
-		"--json",
-		"--output-schema", schemaPath,
-		"--sandbox", "workspace-write",
-		// ユーザー設定のconfig.tomlでネットワークが許可されていても無効にする。
-		"--config", "sandbox_workspace_write.network_access=false",
-		"--disable", "multi_agent",
-		"--ephemeral",
-		"--ignore-rules",
-		"--color", "never",
-		"--cd", workingDir,
-	}
-	if agent.Model != "" {
-		args = append(args, "--model", agent.Model)
-	}
-	args = append(args, "-")
-
-	cmd := exec.Command(agent.Command, args...)
-	cmd.Dir = workingDir
-	cmd.Stdin = bytes.NewReader(prompt)
-	cmd.Env = childEnv(os.Environ())
-
+	cmd := codexCommand(agent, workingDir, schemaPath, prompt)
 	stdout, stderr, runErr := runCommand(ctx, cmd)
 	if runErr != nil {
 		return nil, Metadata{}, stdout, stderr, classifyFailure(stdout, stderr, runErr)
@@ -118,6 +94,39 @@ func runCodex(ctx context.Context, agent config.Agent, workingDir string, prompt
 		return nil, Metadata{}, stdout, stderr, err
 	}
 	return review, metadata, stdout, stderr, nil
+}
+
+func codexCommand(agent config.Agent, workingDir, schemaPath string, prompt []byte) *exec.Cmd {
+	args := []string{
+		"--no-daemon",
+		"--ask-for-approval", "never",
+		"exec",
+		"--json",
+	}
+	if schemaPath != "" {
+		args = append(args, "--output-schema", schemaPath)
+	}
+	args = append(args,
+		"--sandbox", "workspace-write",
+		// ユーザー設定のconfig.tomlでネットワークが許可されていても無効にする。
+		"--config", "sandbox_workspace_write.network_access=false",
+		"--disable", "multi_agent",
+		"--ephemeral",
+		"--ignore-rules",
+		"--color", "never",
+		"--cd", workingDir,
+	)
+	if agent.Model != "" {
+		args = append(args, "--model", agent.Model)
+	}
+	args = append(args, "-")
+
+	cmd := exec.Command(agent.Command, args...)
+	cmd.Dir = workingDir
+	cmd.Stdin = bytes.NewReader(prompt)
+	cmd.Env = childEnv(cmd.Environ())
+
+	return cmd
 }
 
 // codexEvent はCodex CLIの--json出力のJSONLイベントを表します。
@@ -138,6 +147,24 @@ type codexItem struct {
 
 // parseCodex はCodex CLIのJSONL出力を解析し、構造化レビューとメタデータを抽出します。
 func parseCodex(raw []byte, defaultModel string) (*runstore.Review, Metadata, error) {
+	finalText, metadata, err := codexAnswer(raw, defaultModel)
+	if err != nil {
+		return nil, Metadata{}, err
+	}
+	payload := []byte(stripJSONFence(finalText))
+	if err := config.Validate("schema/review-result.json", payload); err != nil {
+		return nil, Metadata{}, fmt.Errorf("%w: invalid Codex review: %v", ErrInvalidOutput, err)
+	}
+
+	var review runstore.Review
+	if err := json.Unmarshal(payload, &review); err != nil {
+		return nil, Metadata{}, err
+	}
+
+	return &review, metadata, nil
+}
+
+func codexAnswer(raw []byte, defaultModel string) (string, Metadata, error) {
 	scanner := bufio.NewScanner(bytes.NewReader(raw))
 	scanner.Buffer(make([]byte, 64*1024), outputLimit)
 
@@ -157,7 +184,7 @@ func parseCodex(raw []byte, defaultModel string) (*runstore.Review, Metadata, er
 	for scanner.Scan() {
 		var event codexEvent
 		if err := json.Unmarshal(scanner.Bytes(), &event); err != nil {
-			return nil, Metadata{}, fmt.Errorf("%w: invalid Codex JSONL event: %v", ErrInvalidOutput, err)
+			return "", Metadata{}, fmt.Errorf("%w: invalid Codex JSONL event: %v", ErrInvalidOutput, err)
 		}
 
 		if event.Model != "" {
@@ -171,14 +198,14 @@ func parseCodex(raw []byte, defaultModel string) (*runstore.Review, Metadata, er
 				b, _ := json.Marshal(event.Error)
 				msg = string(b)
 			}
-			return nil, Metadata{}, classifyMessage("Codex error: "+msg, ErrAgentFailed)
+			return "", Metadata{}, classifyMessage("Codex error: "+msg, ErrAgentFailed)
 		case "turn.failed":
 			msg := event.Message
 			if msg == "" && event.Error != nil {
 				b, _ := json.Marshal(event.Error)
 				msg = string(b)
 			}
-			return nil, Metadata{}, classifyMessage("Codex turn failed: "+msg, ErrAgentFailed)
+			return "", Metadata{}, classifyMessage("Codex turn failed: "+msg, ErrAgentFailed)
 		case "item.completed":
 			if event.Item != nil {
 				if event.Item.Model != "" {
@@ -188,31 +215,24 @@ func parseCodex(raw []byte, defaultModel string) (*runstore.Review, Metadata, er
 					finalText = event.Item.Text
 				}
 			}
+		case "turn.started":
+			terminalSeen = false
+			finalText = ""
 		case "turn.completed":
 			terminalSeen = true
 		}
 	}
 
 	if err := scanner.Err(); err != nil {
-		return nil, Metadata{}, fmt.Errorf("%w: Codex JSONL: %v", ErrInvalidOutput, err)
+		return "", Metadata{}, fmt.Errorf("%w: Codex JSONL: %v", ErrInvalidOutput, err)
 	}
 
 	if !terminalSeen {
-		return nil, Metadata{}, fmt.Errorf("%w: Codex turn did not complete", ErrInvalidOutput)
+		return "", Metadata{}, fmt.Errorf("%w: Codex turn did not complete", ErrInvalidOutput)
 	}
 
 	if finalText == "" {
-		return nil, Metadata{}, fmt.Errorf("%w: Codex returned no agent message", ErrInvalidOutput)
-	}
-
-	payload := []byte(stripJSONFence(finalText))
-	if err := config.Validate("schema/review-result.json", payload); err != nil {
-		return nil, Metadata{}, fmt.Errorf("%w: invalid Codex review: %v", ErrInvalidOutput, err)
-	}
-
-	var review runstore.Review
-	if err := json.Unmarshal(payload, &review); err != nil {
-		return nil, Metadata{}, err
+		return "", Metadata{}, fmt.Errorf("%w: Codex returned no agent message", ErrInvalidOutput)
 	}
 
 	sort.Strings(observed)
@@ -229,5 +249,5 @@ func parseCodex(raw []byte, defaultModel string) (*runstore.Review, Metadata, er
 		ObservedModels: observed,
 	}
 
-	return &review, metadata, nil
+	return finalText, metadata, nil
 }
