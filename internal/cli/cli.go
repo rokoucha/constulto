@@ -37,12 +37,13 @@ type App struct {
 func New() App { return App{Stdout: os.Stdout, Stderr: os.Stderr, Getwd: os.Getwd} }
 
 type commandLine struct {
-	Doctor   doctorCommand   `cmd:"" help:"設定とエージェントCLIの対応状況を確認します。"`
-	Review   reviewCommand   `cmd:"" help:"独立した構造化レビューを実行します。"`
-	Show     showCommand     `cmd:"" help:"保存済みの実行結果を表示します。"`
-	Followup followupCommand `cmd:"" help:"同じ対象へ新しい根拠を追加して再レビューします。"`
-	Skill    skillCommand    `cmd:"" help:"同梱Agent Skillを表示またはインストールします。"`
-	Version  struct{}        `cmd:"" help:"バージョンを表示します。"`
+	Implement implementCommand `cmd:"" help:"隔離した作業コピーで実装を委譲し、差分を保存します。"`
+	Doctor    doctorCommand    `cmd:"" help:"設定とエージェントCLIの対応状況を確認します。"`
+	Review    reviewCommand    `cmd:"" help:"独立した構造化レビューを実行します。"`
+	Show      showCommand      `cmd:"" help:"保存済みの実行結果を表示します。"`
+	Followup  followupCommand  `cmd:"" help:"同じ対象へ新しい根拠を追加して再レビューします。"`
+	Skill     skillCommand     `cmd:"" help:"同梱Agent Skillを表示またはインストールします。"`
+	Version   struct{}         `cmd:"" help:"バージョンを表示します。"`
 }
 
 type doctorCommand struct {
@@ -93,8 +94,8 @@ func (a App) Run(ctx context.Context, args []string) int {
 	if len(args) == 0 {
 		args = []string{"--help"}
 	}
-	if len(args) > 0 && (args[0] == "review" || args[0] == "followup") && os.Getenv("CONSTULTO_DEPTH") != "" && os.Getenv("CONSTULTO_DEPTH") != "0" {
-		fmt.Fprintln(a.Stderr, "recursive constulto review invocation refused")
+	if len(args) > 0 && (args[0] == "review" || args[0] == "followup" || args[0] == "implement") && os.Getenv("CONSTULTO_DEPTH") != "" && os.Getenv("CONSTULTO_DEPTH") != "0" {
+		fmt.Fprintln(a.Stderr, "recursive constulto invocation refused")
 		return 2
 	}
 	if args[0] == "help" {
@@ -111,7 +112,7 @@ func (a App) Run(ctx context.Context, args []string) int {
 	exitCode := -1
 	parser, err := kong.New(&cli,
 		kong.Name("constulto"),
-		kong.Description("独立したコーディングエージェントへ設計・実装レビューを依頼します。"),
+		kong.Description("独立したコーディングエージェントへ設計・実装レビューや実装を依頼します。"),
 		kong.Writers(a.Stdout, a.Stderr),
 		kong.ConfigureHelp(kong.HelpOptions{Compact: true}),
 		kong.Exit(func(code int) { exitCode = code }),
@@ -137,6 +138,8 @@ func (a App) Run(ctx context.Context, args []string) int {
 		return 0
 	case "doctor":
 		return a.doctor(ctx, cli.Doctor)
+	case "implement":
+		return a.implement(ctx, cli.Implement)
 	case "review":
 		return a.review(ctx, cli.Review)
 	case "show <run-id>":
