@@ -1,5 +1,10 @@
 # Changelog
 
+## [v0.0.9](https://github.com/rokoucha/constulto/compare/v0.0.8...v0.0.9) - 2026-12-21
+
+### Fixes and improvements
+- Update Songmu/tagpr action to v1.22.1 by @renovate[bot] in https://github.com/rokoucha/constulto/pull/32
+
 ## [v0.0.8](https://github.com/rokoucha/constulto/compare/v0.0.7...v0.0.8) - 2026-12-06
 
 ### Fixes and improvements
